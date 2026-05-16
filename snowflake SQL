@@ -1,0 +1,299 @@
+CREATE DATABASE IF NOT EXISTS UNIVERSITY_DB;
+use database university_db;
+
+CREATE SCHEMA IF NOT EXISTS RAW_LAYER;
+CREATE SCHEMA IF NOT EXISTS STAGING_LAYER;
+CREATE SCHEMA IF NOT EXISTS ANALYTICS_LAYER;
+CREATE SCHEMA IF NOT EXISTS SECURITY_LAYER;
+
+USE SCHEMA PUBLIC;
+
+CREATE FILE FORMAT IF NOT EXISTS CSV_FORMAT
+TYPE = CSV
+FIELD_OPTIONALLY_ENCLOSED_BY='"'
+SKIP_HEADER=1;
+
+CREATE FILE FORMAT IF NOT EXISTS JSON_FORMAT
+TYPE = JSON;
+
+CREATE STAGE IF NOT EXISTS UNIVERSITY_STAGE;
+
+CREATE OR REPLACE TABLE students (
+    studentId STRING,
+    studentName STRING,
+    department STRING,
+    year NUMBER,
+    email STRING,
+    status STRING
+);
+
+CREATE OR REPLACE TABLE faculty (
+    facultyId STRING,
+    facultyName STRING,
+    specialization STRING,
+    department STRING
+);
+
+CREATE OR REPLACE TABLE examinations (
+    examId STRING,
+    courseId STRING,
+    examDate DATE,
+    totalMarks NUMBER,
+    passPercentage NUMBER
+);
+
+CREATE OR REPLACE TABLE student_result (
+    resultId STRING,
+    studentId STRING,
+    examId STRING,
+    marksObtained NUMBER,
+    resultStatus STRING
+);
+
+CREATE OR REPLACE TABLE courses (
+    courseId STRING,
+    courseName STRING,
+    credits NUMBER,
+    semester NUMBER
+);
+
+COPY INTO students
+FROM @UNIVERSITY_STAGE/students-2.csv
+FILE_FORMAT = CSV_FORMAT;
+
+SELECT * FROM students;
+
+COPY INTO faculty
+FROM @UNIVERSITY_STAGE/faculty-1.csv
+FILE_FORMAT = CSV_FORMAT;
+
+SELECT * FROM faculty;
+
+COPY INTO examinations
+FROM (
+    SELECT $1, $2, TO_DATE($3, 'DD-MM-YYYY'), $4, $5
+    FROM @UNIVERSITY_STAGE/examinations.csv
+)
+FILE_FORMAT = CSV_FORMAT;
+
+SELECT * FROM examinations;
+
+COPY INTO student_result
+FROM @UNIVERSITY_STAGE/student_results-1.csv
+FILE_FORMAT = CSV_FORMAT;
+
+SELECT * FROM student_result;
+
+COPY INTO courses
+FROM @UNIVERSITY_STAGE/courses-1.csv
+FILE_FORMAT = CSV_FORMAT;
+
+SELECT * FROM courses;
+
+SELECT r.resultId
+FROM student_result r
+JOIN examinations e
+ON r.examId = e.examId
+WHERE r.marksObtained > e.totalMarks;
+
+SELECT studentId, examId, COUNT(*)
+FROM student_result
+GROUP BY studentId, examId
+HAVING COUNT(*) > 1;
+
+SELECT s.studentId
+FROM students s
+JOIN student_result r
+ON s.studentId = r.studentId
+WHERE s.status='INACTIVE';
+
+CREATE OR REPLACE TABLE ANALYTICS_LAYER.DIM_STUDENT AS
+SELECT DISTINCT
+    studentId,
+    studentName,
+    department,
+    year,
+    email
+FROM students;
+
+CREATE OR REPLACE TABLE ANALYTICS_LAYER.DIM_COURSE AS
+SELECT DISTINCT
+    courseId,
+    courseName,
+    credits,
+    semester
+FROM courses;
+
+CREATE OR REPLACE TABLE ANALYTICS_LAYER.DIM_EXAM AS
+SELECT DISTINCT
+    examId,
+    courseId,
+    examDate,
+    totalMarks,
+    passPercentage
+FROM examinations;
+
+CREATE TABLE IF NOT EXISTS ANALYTICS_LAYER.FACT_RESULTS (
+    resultId STRING,
+    studentId STRING,
+    examId STRING,
+    courseId STRING,
+    marksObtained NUMBER,
+    resultStatus STRING
+);
+
+CREATE OR REPLACE STREAM RESULT_STREAM
+ON TABLE student_result;
+
+CREATE OR REPLACE TASK RESULT_TASK
+WAREHOUSE = UNIVERSITY
+SCHEDULE = '1 MINUTE'
+AS
+INSERT INTO ANALYTICS_LAYER.FACT_RESULTS
+SELECT
+    r.resultId,
+    r.studentId,
+    r.examId,
+    e.courseId,
+    r.marksObtained,
+    r.resultStatus
+FROM RESULT_STREAM r
+JOIN examinations e
+ON r.examId = e.examId;
+
+ALTER TASK RESULT_TASK RESUME;
+
+CREATE OR REPLACE DYNAMIC TABLE ANALYTICS_LAYER.DT_DEPT_RESULTS
+TARGET_LAG = '1 minute'
+WAREHOUSE = UNIVERSITY
+AS
+SELECT
+    s.department,
+    COUNT(*) AS total_students,
+    AVG(f.marksObtained) AS avg_marks
+FROM ANALYTICS_LAYER.FACT_RESULTS f
+JOIN ANALYTICS_LAYER.DIM_STUDENT s
+ON f.studentId = s.studentId
+GROUP BY s.department;
+
+CREATE OR REPLACE VIEW ANALYTICS_LAYER.VW_TOPPERS AS
+SELECT
+    s.studentName,
+    AVG(f.marksObtained) avg_marks
+FROM ANALYTICS_LAYER.FACT_RESULTS f
+JOIN ANALYTICS_LAYER.DIM_STUDENT s
+ON f.studentId = s.studentId
+GROUP BY s.studentName
+ORDER BY avg_marks DESC;
+
+CREATE OR REPLACE VIEW ANALYTICS_LAYER.MV_DEPT_PERFORMANCE AS
+SELECT
+    s.department,
+    AVG(f.marksObtained) avg_marks
+FROM ANALYTICS_LAYER.FACT_RESULTS f
+JOIN ANALYTICS_LAYER.DIM_STUDENT s
+ON f.studentId = s.studentId
+GROUP BY s.department;
+
+SELECT
+    department,
+    AVG(marksObtained) avg_marks
+FROM ANALYTICS_LAYER.FACT_RESULTS f
+JOIN ANALYTICS_LAYER.DIM_STUDENT s
+ON f.studentId = s.studentId
+GROUP BY department;
+
+show tasks;
+SELECT * FROM ANALYTICS_LAYER.FACT_RESULTS;
+SELECT * FROM ANALYTICS_LAYER.DIM_STUDENT;
+
+SELECT * FROM student_result;
+SELECT * FROM examinations;
+
+
+INSERT INTO ANALYTICS_LAYER.FACT_RESULTS
+(
+    resultId,
+    studentId,
+    examId,
+    courseId,
+    marksObtained,
+    resultStatus
+)
+SELECT
+    r.resultId,
+    r.studentId,
+    r.examId,
+    e.courseId,
+    r.marksObtained,
+    r.resultStatus
+FROM student_result r
+JOIN examinations e
+ON r.examId = e.examId;
+
+SELECT * FROM ANALYTICS_LAYER.FACT_RESULTS;
+
+SELECT DISTINCT examId FROM examinations;
+DESC TABLE examinations;
+
+INSERT INTO ANALYTICS_LAYER.FACT_RESULTS
+(
+    resultId,
+    studentId,
+    examId,
+    courseId,
+    marksObtained,
+    resultStatus
+)
+SELECT
+    r.RESULTID,
+    r.STUDENTID,
+    r.EXAMID,
+    e.COURSEID,
+    r.MARKSOBTAINED,
+    r.RESULTSTATUS
+FROM student_result r
+JOIN examinations e
+ON r.EXAMID = e.EXAMID;
+
+SELECT COUNT(*)
+FROM ANALYTICS_LAYER.FACT_RESULTS;
+
+SELECT
+    s.department,
+    AVG(f.marksObtained) AS avg_marks
+FROM ANALYTICS_LAYER.FACT_RESULTS f
+JOIN ANALYTICS_LAYER.DIM_STUDENT s
+ON f.studentId = s.studentId
+GROUP BY s.department;
+
+CREATE ROLE IF NOT EXISTS ADMIN_ROLE;
+CREATE ROLE IF NOT EXISTS FACULTY_ROLE;
+CREATE ROLE IF NOT EXISTS STUDENT_ROLE;
+
+GRANT USAGE ON DATABASE UNIVERSITY_DB TO ROLE FACULTY_ROLE;
+
+GRANT SELECT ON ALL TABLES IN SCHEMA ANALYTICS_LAYER
+TO ROLE FACULTY_ROLE;
+
+CREATE OR REPLACE SECURE VIEW SECURITY_LAYER.VW_STUDENTS_MASKED AS
+SELECT
+    studentId,
+    studentName,
+    department,
+    year,
+    CASE
+        WHEN CURRENT_ROLE() IN ('ADMIN_ROLE') THEN email
+        ELSE '********'
+    END AS email,
+    status
+FROM PUBLIC.students;
+
+GRANT SELECT ON VIEW SECURITY_LAYER.VW_STUDENTS_MASKED TO ROLE FACULTY_ROLE;
+
+CREATE DATABASE UNIVERSITY_CLONE
+CLONE UNIVERSITY_DB;
+
+ALTER TABLE ANALYTICS_LAYER.FACT_RESULTS
+CLUSTER BY (studentId, examId);
+
